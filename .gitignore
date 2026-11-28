@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Environment files (NEVER COMMIT)
+.env
+.env*
+*.env
+!.env.example
+
+# Uploads and temporary files
+uploads/
+*.log
+
+# IDE & Editor files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
