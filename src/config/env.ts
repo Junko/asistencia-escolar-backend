@@ -14,6 +14,7 @@ export const env = {
   DB_NAME: process.env.DB_NAME || process.env.MYSQLDATABASE || 'chatbot_asistencias',
   JWT_SECRET: process.env.JWT_SECRET || 'supersecrettokenkeyforattendanceapp',
   CORS_ORIGIN: process.env.CORS_ORIGIN || 'http://localhost:4200',
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
 };
 
 // Validación de variables críticas

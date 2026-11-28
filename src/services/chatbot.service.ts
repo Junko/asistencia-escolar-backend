@@ -3,6 +3,7 @@ import { AttendanceRepository } from '../repositories/attendance.repository';
 import { AppDataSource } from '../config/database';
 import { ChatbotInteraction } from '../entities/ChatbotInteraction.entity';
 import { justificationService } from './justification.service';
+import { geminiService } from './gemini.service';
 
 export interface ChatbotResponse {
   reply: string;
@@ -143,23 +144,84 @@ export class ChatbotService {
       );
     }
 
-    // B) Verificar si en el mensaje escribió el nombre de alguno de sus hijos
-    const matchedStudentByName = students.find(s => {
+    // B) Verificar si en el mensaje escribió el nombre de alguno de sus hijos (con resolución de ambigüedad)
+    const matchingStudents = students.filter(s => {
       const fn = s.firstName.toLowerCase().trim();
       const ln = s.lastName.toLowerCase().trim();
-      return cleanMessage.includes(fn) || cleanMessage.includes(ln);
+      const words = fn.split(/\s+/).filter(w => w.length >= 3);
+      return cleanMessage.includes(fn) || cleanMessage.includes(ln) || words.some(w => cleanMessage.includes(w));
     });
 
-    if (matchedStudentByName) {
+    let matchedStudentByName: any = null;
+
+    if (matchingStudents.length === 1) {
+      matchedStudentByName = matchingStudents[0];
       session.activeStudentId = matchedStudentByName.id;
       if (session.draft && session.draft.studentId !== matchedStudentByName.id) {
         session.draft.studentId = matchedStudentByName.id;
         session.draft.studentName = matchedStudentByName.firstName;
       }
+    } else if (matchingStudents.length > 1) {
+      // Ambigüedad detectada (ej. escribió "el de juan" y tiene "Juan Andrés" y "Juanito Jr.")
+      const ambiguousList = matchingStudents.map((s, idx) => `${idx + 1}️⃣ *${s.firstName} ${s.lastName}* (${s.course?.name || 'Secundaria'})`).join('\n');
+      return buildResponse(
+        [
+          `Encontré más de un estudiante que coincide con tu consulta:\n\n${ambiguousList}`,
+          'Por favor presiona o especifica a cuál de ellos te refieres:'
+        ],
+        matchingStudents.map(s => `👦 ${s.firstName} ${s.lastName}`)
+      );
     }
 
     // C) Si tiene 2 o más hijos y aún no ha seleccionado a ninguno
     if (students.length > 1 && !session.activeStudentId) {
+      // Si Gemini está disponible y el usuario hizo una pregunta o saludo conversacional, responder con datos reales
+      if (geminiService.isAvailable()) {
+        try {
+          // Extraer asistencias reales de todos sus hijos para que Gemini no suponga datos inexistentes
+          const realAttendanceSummary: { date: string; status: string; checkInTime?: string; reason?: string }[] = [];
+          for (const s of students) {
+            const atts = await AttendanceRepository.find({
+              where: { student: { id: s.id } },
+              order: { date: 'DESC' },
+              take: 3
+            });
+            atts.forEach(a => {
+              realAttendanceSummary.push({
+                date: a.date,
+                status: `${s.firstName}: ${a.status.toUpperCase()}`,
+                checkInTime: a.checkInTime,
+                reason: a.justificationReason
+              });
+            });
+          }
+
+          const geminiResp = await geminiService.generateChatResponse(message, {
+            studentFirstName: students.map(s => s.firstName).join(' y '),
+            courseName: students.map(s => `${s.firstName}: ${s.course?.name || 'Secundaria'}`).join(', '),
+            recentAttendances: realAttendanceSummary,
+            recentJustifications: [],
+            candidateAbsenceDates: [],
+            siblings: students.map(s => `${s.firstName} ${s.lastName}`)
+          });
+
+          if (geminiResp && geminiResp.bubbles && geminiResp.bubbles.length > 0) {
+            // Incluir botones con los nombres de los hijos para que pueda seleccionar cualquiera en 1 clic
+            const childButtons = students.map(s => `👦 ${s.firstName} ${s.lastName}`);
+            const finalQuicks = [...childButtons];
+            geminiResp.quickReplies.forEach(qr => {
+              if (!finalQuicks.includes(qr) && finalQuicks.length < 5) {
+                finalQuicks.push(qr);
+              }
+            });
+
+            return buildResponse(geminiResp.bubbles, finalQuicks);
+          }
+        } catch (geminiInitErr: any) {
+          console.warn('[ChatbotService] Error invocando Gemini en saludo multi-hijo:', geminiInitErr.message);
+        }
+      }
+
       const childList = students.map((s, idx) => `${idx + 1}️⃣ *${s.firstName} ${s.lastName}* (${s.course?.name || 'Secundaria'})`).join('\n');
       return buildResponse(
         [
@@ -665,9 +727,101 @@ export class ChatbotService {
     }
 
     // =========================================================================
-    // ETAPA 2: INTENCIONES GENERALES (SIN SESIÓN EN CURSO)
+    // ETAPA 2: INTENCIONES GENERALES Y CONSULTAS CONVERSACIONALES
     // =========================================================================
 
+    // Detección de clics en botones de acción exacta predeterminados
+    const isExactActionButton = [
+      '📋 ver asistencias', 'ver asistencias',
+      '📝 justificar inasistencia', 'justificar inasistencia', 'nueva justificación',
+      '📌 estado de solicitudes', 'estado de solicitudes', 'mis justificaciones',
+      '🔴 enviar sin documento', 'enviar sin documento',
+      '❌ cancelar', 'cancelar',
+      '🔄 cambiar de hijo', 'cambiar de hijo', 'cambiar hijo', 'otro hijo'
+    ].includes(cleanMessage);
+
+    // 1. SI GEMINI ESTÁ DISPONIBLE Y EL USUARIO ESCRIBIÓ UN MENSAJE CONVERSACIONAL (NO BOTÓN FIJO)
+    if (geminiService.isAvailable() && !isExactActionButton && !documentUrl) {
+      try {
+        const recentAtt = await AttendanceRepository.find({
+          where: { student: { id: student.id } },
+          order: { date: 'DESC' },
+          take: 5
+        });
+
+        const justificationRepo = AppDataSource.getRepository('JUSTIFICACIONES');
+        const recentJust: any[] = await justificationRepo.find({
+          where: { student: { id: student.id } },
+          order: { registeredAt: 'DESC' },
+          take: 5
+        });
+
+        const candidateAbsenceDates = recentAtt
+          .filter(a => a.status === 'ausente' || a.status === 'tarde')
+          .map(a => a.date);
+
+        const geminiResp = await geminiService.generateChatResponse(message, {
+          studentFirstName: student.firstName,
+          courseName: student.course?.name || 'Secundaria',
+          recentAttendances: recentAtt.map(a => ({
+            date: a.date,
+            status: a.status,
+            checkInTime: a.checkInTime,
+            reason: a.justificationReason
+          })),
+          recentJustifications: recentJust.map(j => ({
+            date: j.absenceDate,
+            status: j.status,
+            reason: j.reason
+          })),
+          candidateAbsenceDates,
+          siblings: students.length > 1 ? students.filter(s => s.id !== student.id).map(s => s.firstName) : [],
+          currentStep: session.draft?.step,
+          draftDate: session.draft?.selectedDate,
+          draftReason: session.draft?.reason
+        });
+
+        if (geminiResp && geminiResp.bubbles && geminiResp.bubbles.length > 0) {
+          resolvedIntent = `gemini_${geminiResp.intent || 'conversational'}`;
+
+          // Si Gemini detectó intención clara de justificar y extrajo fecha
+          if (geminiResp.intent === 'justificar' && candidateAbsenceDates.length > 0) {
+            const detectedDate = geminiResp.extractedDate || this.parseDateSelection(cleanMessage, candidateAbsenceDates);
+            const detectedReason = geminiResp.extractedReason || this.extractReasonFromText(message);
+
+            if (detectedDate) {
+              session.draft = {
+                step: detectedReason ? 'AWAIT_ATTACHMENT_CONFIRMATION' : 'AWAIT_REASON',
+                studentId: student.id,
+                studentName: student.firstName,
+                candidateDates: candidateAbsenceDates,
+                selectedDate: detectedDate,
+                reason: detectedReason || undefined
+              };
+            }
+          }
+
+          const finalResponse = buildResponse(geminiResp.bubbles, geminiResp.quickReplies);
+
+          try {
+            const interactionRepository = AppDataSource.getRepository(ChatbotInteraction);
+            const interaction = interactionRepository.create({
+              parentPhone: phone,
+              messageReceived: message,
+              messageSent: finalResponse.reply,
+              resolvedIntent,
+            });
+            await interactionRepository.save(interaction);
+          } catch (_) {}
+
+          return finalResponse;
+        }
+      } catch (geminiMainErr: any) {
+        console.warn('[ChatbotService] Error en procesamiento conversacional con Gemini:', geminiMainErr.message);
+      }
+    }
+
+    // 2. MOTOR DETERMINISTA LOCAL (FALLBACK O ACCIONES DE BOTÓN FIJO)
     // A) DETECCIÓN DE SALUDO / MENÚ INICIAL
     const isGreeting = matchesAny(cleanMessage, [
       'hola', 'buenas', 'buenos dias', 'buenos días', 'buenas tardes', 'buenas noches',
@@ -698,7 +852,7 @@ export class ChatbotService {
       'ver estado', 'progreso', 'solicitudes', 'mis solicitudes', 'estatus'
     ]);
 
-    let response: ChatbotResponse;
+    let response: ChatbotResponse = buildResponse([]);
 
     if (isAttendanceQuery && !isJustificationQuery) {
       resolvedIntent = 'check_attendance';
@@ -1051,19 +1205,91 @@ export class ChatbotService {
         quicks
       );
     }
-    // F) SALUDO O MENÚ INTERACTIVO PRINCIPAL
+    // F) RESPUESTA INTELIGENTE CON GEMINI 1.5 FLASH (CON DATOS RESTRINGIDOS) O MENÚ GENERAL
     else {
-      resolvedIntent = 'menu';
-      const quicks = ['📋 Ver Asistencias', '📝 Justificar Inasistencia', '📌 Estado de Solicitudes'];
-      if (students.length > 1) quicks.push('🔄 Cambiar de Hijo');
-      response = buildResponse(
-        [
-          `👋 ¡Hola! Bienvenido al *Asistente Virtual EduAsistencia* para Padres y Apoderados.`,
-          `Estoy configurado para atender consultas de *${student.firstName} ${student.lastName}* (${student.course?.name || 'Secundaria'}).`,
-          '¿Qué deseas consultar hoy? Elige una opción rápida o escribe tu consulta:'
-        ],
-        quicks
-      );
+      let geminiHandled = false;
+
+      if (geminiService.isAvailable()) {
+        try {
+          const recentAtt = await AttendanceRepository.find({
+            where: { student: { id: student.id } },
+            order: { date: 'DESC' },
+            take: 5
+          });
+
+          const justificationRepo = AppDataSource.getRepository('JUSTIFICACIONES');
+          const recentJust: any[] = await justificationRepo.find({
+            where: { student: { id: student.id } },
+            order: { registeredAt: 'DESC' },
+            take: 5
+          });
+
+          const candidateAbsenceDates = recentAtt
+            .filter(a => a.status === 'ausente' || a.status === 'tarde')
+            .map(a => a.date);
+
+          const geminiResp = await geminiService.generateChatResponse(message, {
+            studentFirstName: student.firstName,
+            courseName: student.course?.name || 'Secundaria',
+            recentAttendances: recentAtt.map(a => ({
+              date: a.date,
+              status: a.status,
+              checkInTime: a.checkInTime,
+              reason: a.justificationReason
+            })),
+            recentJustifications: recentJust.map(j => ({
+              date: j.absenceDate,
+              status: j.status,
+              reason: j.reason
+            })),
+            candidateAbsenceDates,
+            siblings: students.length > 1 ? students.filter(s => s.id !== student.id).map(s => s.firstName) : [],
+            currentStep: session.draft?.step,
+            draftDate: session.draft?.selectedDate,
+            draftReason: session.draft?.reason
+          });
+
+          if (geminiResp && geminiResp.bubbles && geminiResp.bubbles.length > 0) {
+            resolvedIntent = `gemini_${geminiResp.intent || 'conversational'}`;
+
+            // Si el apoderado expresó intención de justificar en su mensaje conversacional
+            if (geminiResp.intent === 'justificar' && candidateAbsenceDates.length > 0) {
+              const detectedDate = geminiResp.extractedDate || this.parseDateSelection(cleanMessage, candidateAbsenceDates);
+              const detectedReason = geminiResp.extractedReason || this.extractReasonFromText(message);
+
+              if (detectedDate) {
+                session.draft = {
+                  step: detectedReason ? 'AWAIT_ATTACHMENT_CONFIRMATION' : 'AWAIT_REASON',
+                  studentId: student.id,
+                  studentName: student.firstName,
+                  candidateDates: candidateAbsenceDates,
+                  selectedDate: detectedDate,
+                  reason: detectedReason || undefined
+                };
+              }
+            }
+
+            response = buildResponse(geminiResp.bubbles, geminiResp.quickReplies);
+            geminiHandled = true;
+          }
+        } catch (geminiErr: any) {
+          console.warn('[ChatbotService] Error en procesamiento con Gemini:', geminiErr.message);
+        }
+      }
+
+      if (!geminiHandled) {
+        resolvedIntent = 'menu';
+        const quicks = ['📋 Ver Asistencias', '📝 Justificar Inasistencia', '📌 Estado de Solicitudes'];
+        if (students.length > 1) quicks.push('🔄 Cambiar de Hijo');
+        response = buildResponse(
+          [
+            `👋 ¡Hola! Bienvenido al *Asistente Virtual EduAsistencia* para Padres y Apoderados.`,
+            `Estoy configurado para atender consultas de *${student.firstName} ${student.lastName}* (${student.course?.name || 'Secundaria'}).`,
+            '¿Qué deseas consultar hoy? Elige una opción rápida o escribe tu consulta:'
+          ],
+          quicks
+        );
+      }
     }
 
     // Registrar interacción en base de datos
